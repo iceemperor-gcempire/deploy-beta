@@ -274,9 +274,14 @@ renderer.setSize(innerWidth, innerHeight);
 // — 실행 중 자동 변경은 화면 깜박임을 유발해 제거함.
 const BASE_PR = Math.min(devicePixelRatio, IS_MOBILE ? 1.5 : 2);
 let renderScale = 1.0;
+/* 픽셀 예산 (#386): 4K 화면에서 원본 해상도로 그리면 픽셀 수가 1440p 의 2.25배라 후처리(AO·MSAA·블룸) 비용이 그대로 불어난다.
+   '원본' 을 고르지 않는 한 그리기 버퍼를 1440p 상당(약 369만 픽셀)으로 묶고, 그 위에 높음/중간/낮음 배율을 곱한다. 1440p 이하 화면은 달라지지 않는다. */
+const PIXEL_BUDGET = 2560 * 1440;
+let renderNative = false;
 let composer = null; // 포스트프로세싱 (#139) — setupPostFX 에서 생성
 function applyRenderScale() {
-  const pr = BASE_PR * renderScale;
+  const base = renderNative ? BASE_PR : Math.min(BASE_PR, Math.sqrt(PIXEL_BUDGET / Math.max(1, innerWidth * innerHeight)));
+  const pr = base * renderScale;
   renderer.setPixelRatio(pr);
   if (composer) { composer.setPixelRatio(pr); composer.setSize(innerWidth, innerHeight); }
 }
@@ -429,7 +434,7 @@ addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
-  if (composer) composer.setSize(innerWidth, innerHeight);
+  applyRenderScale(); /* 창 크기가 바뀌면 픽셀 예산도 다시 계산 (#386) */
 });
 
 // 포스트프로세싱 파이프라인 (#139) — RenderPass → GTAO(AO) → Bloom → OutputPass(톤매핑/sRGB)
@@ -9407,15 +9412,32 @@ function loop() {
   updateSunShadow(); // 그림자 범위 추종 (#319)
   if (gradePass) gradePass.uniforms.uTime.value = now / 1000;
   if (renderHold) return;                 // 셰이더 선컴파일 중 (#325)
+  if (PERF_HUD) perfHudTick(now);
   if (composer) composer.render();       // 항상 컴포저 경유 (톤매핑 일관) — 효과 OFF 는 GTAO/블룸 패스만 비활성
   else renderer.render(scene, camera);
 }
 
+/* 성능 표시 (#386): 주소에 ?perf=1 — fps·프레임 간격·그리기 버퍼 크기·GPU 이름. 다른 PC 에서 무엇이 병목인지 숫자로 받기 위한 것. */
+const PERF_HUD = new URLSearchParams(location.search).get('perf') === '1';
+let _phEl = null, _phLast = 0, _phN = 0, _phT0 = 0, _phMax = 0, _phGpu = '';
+function perfHudTick(now) {
+  if (!_phEl) {
+    _phEl = document.createElement('div'); _phEl.style.cssText = 'position:fixed;left:8px;top:8px;z-index:90;font:12px/1.5 monospace;color:#d8ffd0;background:rgba(0,0,0,.6);padding:5px 8px;white-space:pre;pointer-events:none'; document.body.appendChild(_phEl);
+    try { const gl = renderer.getContext(), e = gl.getExtension('WEBGL_debug_renderer_info'); _phGpu = String(e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)).slice(0, 90); } catch { _phGpu = '?'; }
+    _phT0 = now; _phLast = now;
+  }
+  const d = now - _phLast; _phLast = now; _phN++; if (d > _phMax) _phMax = d;
+  if (now - _phT0 >= 1000) {
+    const gl = renderer.getContext(), fps = _phN * 1000 / (now - _phT0);
+    _phEl.textContent = `${fps.toFixed(0)} fps · 평균 ${(1000 / fps).toFixed(1)} ms · 최대 ${_phMax.toFixed(0)} ms\n버퍼 ${gl.drawingBufferWidth}x${gl.drawingBufferHeight} (창 ${innerWidth}x${innerHeight} · dpr ${devicePixelRatio}) · AO ${gtaoPass && gtaoPass.enabled ? 'on' : 'off'}\n${_phGpu}`;
+    _phN = 0; _phT0 = now; _phMax = 0;
+  }
+}
 // 해상도는 고정 설정값(High/Med/Low)으로만 바꿈 — 실행 중 자동 변경은 버퍼 리사이즈로 화면이
 // 깜박여서 폐기(#136). 사용자가 메뉴에서 선택, localStorage 저장.
-const RES_LEVELS = { high: 1.0, medium: 0.82, low: 0.66 };
+const RES_LEVELS = { native: 1.0, high: 1.0, medium: 0.82, low: 0.66 }; /* native = 픽셀 예산 없이 화면 원본 해상도 (#386) */
 function setResolution(level) {
-  renderScale = RES_LEVELS[level] || 1.0;
+  renderScale = RES_LEVELS[level] || 1.0; renderNative = level === 'native';
   applyRenderScale();
   try { localStorage.setItem('exshoot_res', level); } catch {}
   document.querySelectorAll('#res-row button[data-res]').forEach((b) => b.classList.toggle('active', b.dataset.res === level));
@@ -9481,7 +9503,7 @@ window.__ex = {
   },
   _startRaid(k) { startRaid(k); }, keys, get pc() { return pc; }, // 모션 QA (#328): 키 주입·캐릭터 액션 가중치 확인
   _hitDir(i, x, z) { const e = enemies[i]; if (!e || e.dead) return null; e.state = 'combat'; e.rollT = 1; enemyHitReact(e, false, new THREE.Vector3(x, 0, z)); e.rollT = 0; return { side: enemyHitSide(e, new THREE.Vector3(x, 0, z)), clip: e.oneShot ? e.oneShot.getClip().name : null }; },
-  _killDir(i, x, z) { const e = enemies[i]; if (!e || e.dead) return null; killEnemy(e, new THREE.Vector3(x, 0, z)); return { side: enemyHitSide(e, new THREE.Vector3(x, 0, z)), clip: e.actDeath ? e.actDeath.getClip().name : null }; }, _renderer: renderer, _scene: scene, get _gfx() { return { scale: renderScale, ao: !!(gtaoPass && gtaoPass.enabled), bloom: !!(bloomPass && bloomPass.enabled) }; }, _airdrop() { triggerAirdrop(); }, _beginRaid(k) { return beginRaid(k); }, _loadBaked(k) { return loadBaked(k); }, get bakeInfo() { return { hash: SRC_HASH, loaded: Object.keys(BAKED), last: lastBuildInfo }; },
+  _killDir(i, x, z) { const e = enemies[i]; if (!e || e.dead) return null; killEnemy(e, new THREE.Vector3(x, 0, z)); return { side: enemyHitSide(e, new THREE.Vector3(x, 0, z)), clip: e.actDeath ? e.actDeath.getClip().name : null }; }, _renderer: renderer, _scene: scene, _setRes(l) { setResolution(l); }, get _composer() { return composer; }, get _passes() { return { gtao: gtaoPass, bloom: bloomPass, grade: gradePass }; }, get _gfx() { return { scale: renderScale, ao: !!(gtaoPass && gtaoPass.enabled), bloom: !!(bloomPass && bloomPass.enabled) }; }, _airdrop() { triggerAirdrop(); }, _beginRaid(k) { return beginRaid(k); }, _loadBaked(k) { return loadBaked(k); }, get bakeInfo() { return { hash: SRC_HASH, loaded: Object.keys(BAKED), last: lastBuildInfo }; },
   _fire() { if (state.phase !== 'raid') return; if (gun.mag <= 0) gun.mag = GUN.magSize; fireShot(); }, // QA: 트리거 게이트(포인터락·raiseT 등) 우회 1발, 탄창 자동 보충 (#292)
   get rangeTargets() { return rangeTargets; }, get drill() { return drill; }, _startDrill() { startDrill(); }, _rangeTick(dt) { updateRangeTargets(dt); }, _cycleDrillMode() { cycleDrillMode(); }, get recoilPat() { return recoilPat; }, // QA (#295/#298)
   get grassField() { return grassField; }, GRASS,
