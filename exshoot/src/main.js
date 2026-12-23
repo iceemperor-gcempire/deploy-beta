@@ -3,7 +3,9 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ATMO, buildSkyVolume } from 'exshoot/atmosphere'; // 셰이더 조각을 바꾸므로 재질이 컴파일되기 전에 (#392)
+import { ScenePass } from 'exshoot/pipeline';
+import { createFX } from 'exshoot/fx';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
@@ -439,27 +441,22 @@ addEventListener('resize', () => {
 
 // 포스트프로세싱 파이프라인 (#139) — RenderPass → GTAO(AO) → Bloom → OutputPass(톤매핑/sRGB)
 // scene 은 이 시점에 아직 비어 있어도 무방(패스는 참조만 보유). 조명/환경 설정 후 호출.
-let gtaoPass = null, bloomPass = null, gradePass = null;
+let scenePass = null, gtaoPass = null, bloomPass = null, gradePass = null;
 function setupPostFX() {
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
-  const rt = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, samples: IS_MOBILE ? 0 : 4 });
+  const rt = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, depthBuffer: false }); // MSAA 는 장면 타깃(ScenePass)에만 — 후처리 패스마다 리졸브하던 비용 제거 (#392)
   composer = new EffectComposer(renderer, rt);
   composer.setSize(innerWidth, innerHeight);
   composer.setPixelRatio(BASE_PR * renderScale);
-  composer.addPass(new RenderPass(scene, camera));
   if (!IS_MOBILE) {
     try {
       gtaoPass = new GTAOPass(scene, camera, size.x, size.y);
       gtaoPass.output = GTAOPass.OUTPUT.Default;
       gtaoPass.blendIntensity = 0.9;
       try { gtaoPass.updateGtaoMaterial({ radius: 0.5, scale: 1.1, samples: 16 }); } catch {}
-      // 알파 컷아웃·반투명(카드 나무·벚꽃·체인 펜스·유리·꽃잎)은 AO 법선/깊이 패스에서 제외 (#319): 오버라이드 재질이 alphaTest 를 무시해
-      // 카드 사각형 전체가 깊이에 찍혀 수관에 검은 사각 AO 가 생기던 문제. 가시성은 GTAOPass 의 캐시가 복원한다.
-      const ov = gtaoPass.overrideVisibility.bind(gtaoPass);
-      gtaoPass.overrideVisibility = function () { ov(); this.scene.traverse((o) => { const m = o.material; if (o.isMesh && m && !Array.isArray(m) && ((m.alphaTest > 0 && !o.userData.aoSolid) || m.transparent || o.userData.noAO)) o.visible = false; }); };
-      composer.addPass(gtaoPass);
     } catch (e) { console.warn('GTAO 생략:', e && e.message); }
   }
+  scenePass = new ScenePass(scene, camera, gtaoPass, IS_MOBILE ? 0 : 4); composer.addPass(scenePass); // 장면 + AO(깊이에서 계산) (#392)
   // 블룸: 아주 밝은 부분만 은은하게 (너무 세던 값 하향, #148)
   bloomPass = new UnrealBloomPass(new THREE.Vector2(size.x, size.y), 0.22, 0.5, 0.9); // strength, radius, threshold
   composer.addPass(bloomPass);
@@ -529,6 +526,7 @@ function applyLook(key) {
   renderer.toneMapping = L.tone === 'neutral' ? THREE.NeutralToneMapping : L.tone === 'agx' ? THREE.AgXToneMapping : THREE.ACESFilmicToneMapping;
   if (gradePass) { const g = gradePass.uniforms, G = L.grade; g.uContrast.value = G.contrast; g.uSat.value = G.sat; g.uVig.value = G.vig; g.uShadow.value.set(...G.shadow); g.uHigh.value.set(...G.high); g.uGrain.value = G.grain; }
   setFog(L.fog[0], L.fog[1]);
+  ATMO.uFogSun.value.copy(sun.color).multiplyScalar(L.fogSun ?? 0.42); ATMO.uFogSunDir.value.copy(skyUniforms.uSunDir.value); ATMO.uHaze.value.x = L.haze ?? 0.22;
   rebuildEnv(L.env);
 }
 applyLook('default');
@@ -552,6 +550,7 @@ function charMat(src) {
     sh.uniforms.uCharRim = { value: CHAR_SHADE.rim };
     sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform float uCharRim;')
       .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>
+      totalEmissiveRadiance *= mix(0.75, 1.0, smoothstep(uSkyMin, 1.0, skyV));                                  // 실내에선 기본 밝기를 낮춘다 (#392)
       #if NUM_DIR_LIGHTS > 0
       { vec3 rv = normalize(vViewPosition); float rf = pow(1.0 - saturate(dot(normal, rv)), 3.0);                 // 림라이트: 윤곽 × 태양을 향한 쪽
         reflectedLight.directDiffuse += diffuseColor.rgb * directionalLights[0].color * (rf * smoothstep(-0.15, 0.55, dot(normal, directionalLights[0].direction)) * uCharRim * 0.3183); }
@@ -857,6 +856,7 @@ async function loadAssets() {
     CHAR_CLIPS[key] = { idle, run, death, hitChest, hitHead, shoot, reload, crouchIdle, roll, aimUp, aimDown, walk: walkC, limp, alert, aim: aimPose, aimNeutral, idleGun, readyGun, k };
   }
 
+  regradeProps();
   buildViewmodel();
   buildPlayerChar();
   assetsReady = true;
@@ -998,6 +998,29 @@ function placeModel(key, x, z, { rotY = 0, height = null, width = null, collide 
   return m;
 }
 
+// 장난감 색 소품을 현장 색으로 (#392): 원본 팔레트 텍스처를 읽을 때 한 번 다시 칠한다. 모양·UV·재질 수는 그대로라 비용이 없다.
+function regradeProps() {
+  const lum = (r, g, b) => r * 0.3 + g * 0.59 + b * 0.11, sat = (r, g, b) => { const M = Math.max(r, g, b); return M ? (M - Math.min(r, g, b)) / M : 0; };
+  const mixTo = (tr, tg, tb, base, k) => (r, g, b) => { const l = base + lum(r, g, b) / 255 * k; return [tr * l, tg * l, tb * l]; };
+  const olive = mixTo(112, 116, 78, 0.42, 0.72), steel = mixTo(150, 150, 138, 0.2, 0.75);
+  const crate = (r, g, b) => (sat(r, g, b) > 0.35 ? olive(r, g, b) : steel(r, g, b));              // 보라·노랑 플라스틱 → 올리브 군용 상자
+  const fade = (k, m) => (r, g, b) => { const l = lum(r, g, b); return [(l + (r - l) * k) * m, (l + (g - l) * k) * m, (l + (b - l) * k) * m]; };
+  const plan = { crate, crateWide: crate, box: mixTo(196, 158, 112, 0.25, 0.8), boxLarge: mixTo(196, 158, 112, 0.25, 0.8), barrel: fade(0.62, 0.82), fence: mixTo(150, 128, 102, 0.2, 0.85), fenceFort: mixTo(150, 128, 102, 0.2, 0.85), fenceDoor: mixTo(150, 128, 102, 0.2, 0.85), carVan: fade(0.6, 0.86), carTruck: fade(0.6, 0.86), carSedan: fade(0.55, 0.86), carSuv: fade(0.55, 0.86), carDelivery: fade(0.6, 0.86) };
+  let n = 0;
+  for (const [key, f] of Object.entries(plan)) {
+    const done = new Map(), seen = new Set(); if (!ASSETS[key]) continue;
+    ASSETS[key].scene.traverse((o) => {
+      const m = o.isMesh && o.material, src = m && m.map; if (!src || !src.image || seen.has(m)) return; seen.add(m); // 재질 하나를 여러 메시가 같이 쓴다 — 두 번 칠하면 검어진다
+      if (!done.has(src)) {
+        const c = document.createElement('canvas'); c.width = src.image.width; c.height = src.image.height; const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(src.image, 0, 0);
+        const d = g.getImageData(0, 0, c.width, c.height), a = d.data; for (let i = 0; i < a.length; i += 4) { const q = f(a[i], a[i + 1], a[i + 2]); a[i] = q[0]; a[i + 1] = q[1]; a[i + 2] = q[2]; } g.putImageData(d, 0, 0);
+        const t = new THREE.CanvasTexture(c); t.flipY = src.flipY; t.colorSpace = src.colorSpace; t.wrapS = src.wrapS; t.wrapT = src.wrapT; t.minFilter = src.minFilter; t.magFilter = src.magFilter; t.name = src.name; done.set(src, t); n++;
+      }
+      m.map = done.get(src); m.roughness = Math.max(m.roughness ?? 0.8, 0.8);
+    });
+  }
+  console.info(`[props] 팔레트 다시 칠함 ${n}`);
+}
 // 프롭 풍화 리컬러 (#216): Kenney 밝은 톤 GLB(탱크·굴뚝 등)를 어둡고 거칠게 → 산업 폐허 톤.
 function weatherModel(m, mul = 0.66, rough = 0.92) {
   m.traverse((o) => {
@@ -1016,7 +1039,7 @@ function weatherModel(m, mul = 0.66, rough = 0.92) {
 // 숲 ~490그루가 ~100 draw call. 이동 콜라이더는 줄기만(서서 엄폐, 옛 placeTree 규약), 병합 메시는 obstacleMeshes(탄착/LOS). vertexColors 로 명도 변주.
 const CANOPY_MAT = {};
 // 카드 텍스처 반사율 보정 (#362): 침엽 0.06·풀 0.11 로 활엽(0.16)보다 훨씬 어두워 검게 보였다 → 재질 색(>1 배율)으로 맞춘다
-const CANOPY_GAIN = { canopy_pine: [2.0, 2.05, 1.8], grass_card: [1.5, 1.38, 1.25], canopy_broad_a: [1.12, 1.08, 1.0] };
+const CANOPY_GAIN = { canopy_pine: [2.0, 1.74, 1.72], grass_card: [1.5, 1.24, 1.25], canopy_broad_a: [1.14, 0.95, 1.05], canopy_broad_b: [1.1, 0.92, 1.05] }; // (#392) 초록 채널을 낮춰 형광빛을 뺐다
 function canopyMat(key) {
   if (!CANOPY_MAT[key]) {
     const m = CANOPY_MAT[key] = foliageNoFlip(new THREE.MeshStandardMaterial({ map: CANOPY_TEX[key] || null, color: CANOPY_TEX[key] ? 0xffffff : 0x4a6a35, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 0.95, metalness: 0, vertexColors: true }));
@@ -1659,6 +1682,7 @@ function renderEquipUI() {
 }
 
 function openEquipScreen() {
+  ATMO.uSkyBox.value.w = 0; // 미리보기 총은 맵 원점에 있다 — 맵의 하늘 가림을 받지 않게 (#392)
   $('equip-screen').style.display = 'flex'; // 먼저 표시 (display:none 상태선 canvas 크기 0)
   const c = $('equip-canvas');
   if (!equipRenderer) {
@@ -1667,7 +1691,7 @@ function openEquipScreen() {
     equipRenderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     equipRenderer.toneMapping = THREE.ACESFilmicToneMapping;
     equipScene = new THREE.Scene();
-    equipScene.add(new THREE.HemisphereLight(0xcfdcec, 0x54483a, 1.4));
+    equipScene.add(new THREE.HemisphereLight(0xdfe8f2, 0x6a6256, 2.4));
     const d = new THREE.DirectionalLight(0xffe0b0, 2.2);
     d.position.set(1, 2, 1.5);
     equipScene.add(d);
@@ -1677,7 +1701,7 @@ function openEquipScreen() {
       const es = new THREE.Scene();
       es.add(new THREE.Mesh(new THREE.SphereGeometry(10, 24, 12), skyMat));
       equipScene.environment = pm.fromScene(es, 0.04).texture;
-      equipScene.environmentIntensity = 0.55;
+      equipScene.environmentIntensity = 1.15; { const rim = new THREE.DirectionalLight(0xbcd4ff, 2.6); rim.position.set(-1.2, 0.8, -1.4); equipScene.add(rim); } // 윤곽광 (#392)
       pm.dispose();
     }
     equipCam = new THREE.PerspectiveCamera(34, c.clientWidth / c.clientHeight, 0.01, 10);
@@ -2000,8 +2024,8 @@ const TEXMAT_DEF = {
   paving: [0xb4b1a7, 0.95, 2.2, 'concrete'],      // ambientCG Concrete047A 보도/광장 (#268)
   plasterbroken: [0xb9b0a2, 0.95, 2.6, 'concrete'], // ambientCG PaintedPlaster006 벗겨진 페인트 파사드 (#277)
   brickdirty: [0x9a8578, 0.93, 2.4, 'brick'],       // ambientCG Bricks090 때 탄 공장 벽돌 (#277)
-  barkoak: [0xbfae96, 1.0, 1.1, 'trunk'],           // ambientCG Bark012 참나무 껍질 — 활엽 줄기 (#280)
-  barkfir: [0xb5a28c, 1.0, 1.0, 'trunk'],           // Bark014 전나무 껍질 — 침엽 줄기
+  barkoak: [0x9c978e, 1.0, 1.1, 'trunk'],           // ambientCG Bark012 참나무 껍질 — 활엽 줄기 (#280)
+  barkfir: [0x989289, 1.0, 1.0, 'trunk'],           // Bark014 전나무 껍질 — 침엽 줄기
   barkdark: [0xa39886, 1.0, 1.0, 'trunk'],          // Bark006 어두운 껍질 — 고사목
   kawara: [0xc4c8ce, 0.72, 2.2, 'roof'],             // ambientCG RoofingTiles013A 흑회색 기와 (#319)
   siding: [0xffffff, 0.82, 1.6, 'concrete'],         // WoodSiding009 크림 사이딩 → 틴트 변주
@@ -2377,8 +2401,9 @@ function loadBaked(key) { // 레이드 시작 전 비동기 로드(1회 캐시).
 }
 // 굽기 페이지(index.html?bake=1): 전 맵을 기록 모드로 빌드 → gzip → POST. scripts/bake_maps.py 가 받아 assets/baked 에 저장
 async function bakeAllMaps() {
+  const only = (new URLSearchParams(location.search).get('bake') || '').split(','), pick = Object.keys(MAPS).filter((k) => only.includes(k)); // ?bake=1 이면 전부, ?bake=urban,range 면 그 맵만 (나눠 굽기 #392)
   const hash = await SRC_HASH_P, summary = [];
-  for (const key of Object.keys(MAPS)) {
+  for (const key of pick.length ? pick : Object.keys(MAPS)) {
     if (builtMapKey) tearDownStatic(); builtMapKey = null;
     BAKE.mode = 'record'; BAKE.seq = 0; BAKE.out = []; BAKE.fail = null;
     const t0 = performance.now();
@@ -3443,8 +3468,9 @@ function spawnBoss(avoidPos) {
   m.model.traverse((o) => {
     if ((o.isMesh || o.isSkinnedMesh) && o.material && !o.userData.gear) { // 장비는 자체 팔레트(boss)라 틴트 제외 (#331)
       o.material = o.material.clone(); // 재질 공유 해제 후 틴트
-      o.material.color.multiply(new THREE.Color(0.4, 0.16, 0.18)); // 어두운 적갈색
-      if (o.material.userData.charShade) o.material.emissive.multiply(new THREE.Color(0.4, 0.16, 0.18)); // 툰 재질은 기본 밝기(자체 발광)도 같이 틴트 (#365)
+      const bt = /face|skin|body|eye|brow|mouth/i.test(o.material.name) ? new THREE.Color(0.86, 0.78, 0.76) : new THREE.Color(0.30, 0.24, 0.26); // (#392) 전엔 살까지 붉게 물들여 마네킹 같았다 — 옷·머리만 어둡게, 붉은색은 장비가 맡는다
+      o.material.color.multiply(bt);
+      if (o.material.userData.charShade) o.material.emissive.multiply(bt); // 툰 재질은 기본 밝기(자체 발광)도 같이 틴트 (#365)
     }
   });
   m.group.position.copy(p);
@@ -3689,6 +3715,27 @@ function coverTick(e, dt, dist) {
   }
   return { moveDir: null, speed: 0, faceMove: false, noFire: false };
 }
+// 캐릭터 그리기 비용 (#392): 한 명이 메시 약 20개라 14명을 늘 다 그리면 드로콜의 큰 몫이었다. 화면 밖이면 감추고, 그림자는 가까운 적의 큰 메시만.
+// 광원은 캐릭터에 달려 있지 않으므로 visible 을 바꿔도 셰이더는 다시 컴파일되지 않는다.
+const _cullF = new THREE.Frustum(), _cullM = new THREE.Matrix4(), _cullS = new THREE.Sphere();
+const cullStats = { shown: 0, hidden: 0 };
+function cullCharacters() {
+  camera.updateMatrixWorld(); _cullF.setFromProjectionMatrix(_cullM.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)); cullStats.shown = cullStats.hidden = 0;
+  for (const e of enemies) {
+    const p = e.group.position, d = Math.hypot(p.x - camera.position.x, p.z - camera.position.z); _cullS.center.set(p.x, p.y + 0.9, p.z); _cullS.radius = 1.7;
+    const inView = _cullF.intersectsSphere(_cullS), show = inView || d < 22, sh = d < 48; // 화면 밖이라도 가까우면 그림자가 들어올 수 있다
+    if (show !== e.group.visible) e.group.visible = show; if (show) cullStats.shown++; else cullStats.hidden++;
+    if (e._sh !== sh) { e._sh = sh; if (!e._cast) { e._cast = []; e.model.traverse((o) => { if (o.isMesh && o.castShadow) { if (o.material && /face|eye|brow|mouth/i.test(o.material.name)) o.castShadow = false; else e._cast.push(o); } }); } for (const o of e._cast) o.castShadow = sh; }
+  }
+}
+// 작은 소품은 멀면 그림자를 끈다 — 4096 그림자 맵에서 몇 텍셀 되지 않는다
+let smallCasters = [], smallT = 0;
+function collectSmallCasters() {
+  smallCasters = []; const s = new THREE.Sphere(), sc = new THREE.Vector3(); scene.updateMatrixWorld();
+  scene.traverse((o) => { if (!o.isMesh || !o.castShadow || o.isSkinnedMesh || o.isInstancedMesh || !o.frustumCulled || !o.geometry.attributes.position) return; if (!o.geometry.boundingSphere) o.geometry.computeBoundingSphere(); s.copy(o.geometry.boundingSphere).applyMatrix4(o.matrixWorld); if (s.radius < 1.3) smallCasters.push({ o, x: s.center.x, z: s.center.z, r: s.radius }); });
+  smallT = 0; updateSmallCasters(1); console.info(`[shadow] 거리로 끄는 소품 ${smallCasters.length}`);
+}
+function updateSmallCasters(dt) { smallT -= dt; if (smallT > 0) return; smallT = 0.35; for (const c of smallCasters) c.o.castShadow = Math.hypot(c.x - player.pos.x, c.z - player.pos.z) < 16 + c.r * 26; }
 function updateEnemy(e, dt) {
   if (e.dead) {
     if (e.actDeath) {
@@ -4045,6 +4092,7 @@ function enemyShoot(e, dist) {
     if (aim.y < player.pos.y + 0.05) aim.y = player.pos.y + 0.05; // 발밑 지면에 맞게(땅 속으로 사라지지 않게)
   }
   const dir = aim.sub(muzzle).normalize();
+  if (FX) FX.muzzle(muzzle, dir, {}); // (#392)
   const dmg = (ENEMY.damageMin + Math.random() * (ENEMY.damageMax - ENEMY.damageMin)) * (e.boss ? 1.5 : 1);
   return spawnEnemyProjectile(muzzle, dir, dmg, e, hit);
 }
@@ -4053,8 +4101,6 @@ let lastEnvHit = null; // QA (#343): 적 탄이 마지막으로 맞은 환경 �
 function spawnEnemyProjectile(muzzle, dir, dmg, e, rolled) {
   const pr = { pos: muzzle.clone(), vel: dir.clone().multiplyScalar(ENEMY.velocity), t: 0, dist: 0, range: ENEMY.fireRange * 3, dmgBody: dmg, dmgHead: dmg,
     line: null, enemy: true, from: e, rolled, result: null, origin: muzzle.clone(), whizzed: false, hitPlayer: false };
-  const geo = new THREE.BufferGeometry().setFromPoints([muzzle, muzzle]); // 라이브 트레이서(총구→현재 위치), 소멸 후 0.07s 페이드
-  pr.line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xffaa66, transparent: true, opacity: 0.85 })); scene.add(pr.line);
   projectiles.push(pr); lastEnemyShot = pr;
   return pr;
 }
@@ -4215,18 +4261,25 @@ let EXTRACT_CANDIDATES = [
   { name: '북서 수풀', pos: new THREE.Vector3(-76, 0, -76) },
 ];
 
+// (#392) 형광 원통 → 가운데가 밝고 가장자리·위아래로 스러지는 빛줄기 + 신호탄 연기. 셰이더는 하나(재질은 색마다 유니폼만 다르다)
+const BEAM = { geo: null, ringGeo: null };
+function beamMat(color, ring = false) {
+  return new THREE.ShaderMaterial({ transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, uniforms: { uCol: { value: new THREE.Color(color) }, uA: { value: 1 }, uRing: { value: ring ? 1 : 0 } },
+    vertexShader: 'varying vec3 vN, vV; varying float vY, vR; void main(){ vec4 mv = modelViewMatrix * vec4(position, 1.0); vN = normalMatrix * normal; vV = -mv.xyz; vY = position.y / 46.0; vR = length(position.xy); gl_Position = projectionMatrix * mv; }',
+    fragmentShader: `uniform vec3 uCol; uniform float uA, uRing; varying vec3 vN, vV; varying float vY, vR;
+      void main(){ float d = length(vV), a;
+        if (uRing > 0.5) a = 0.34;
+        else a = pow(abs(dot(normalize(vN), normalize(vec3(vV.x, 0.0, vV.z) + vec3(1e-4)))), 2.5) * pow(1.0 - clamp(vY, 0.0, 1.0), 1.6) * 0.34 * smoothstep(2.0, 14.0, d);
+        gl_FragColor = vec4(uCol * a * uA, 1.0); }` });
+}
 function makeExtractBeacon(pos, color, sharedLight) {
-  const beam = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.4, 0.4, 40, 12, 1, true),
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.35, side: THREE.DoubleSide, depthWrite: false }));
-  beam.position.set(pos.x, 20, pos.z); scene.add(beam);
-  const ring = new THREE.Mesh(
-    new THREE.RingGeometry(EXTRACT_RADIUS - 0.4, EXTRACT_RADIUS, 40),
-    new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.5, side: THREE.DoubleSide }));
-  ring.rotation.x = -Math.PI / 2; ring.position.set(pos.x, terrainH(pos.x, pos.z) + 0.05, pos.z); scene.add(ring);
+  const gy = terrainH(pos.x, pos.z), beam = new THREE.Mesh(BEAM.geo || (BEAM.geo = new THREE.CylinderGeometry(0.55, 0.32, 46, 20, 1, true).translate(0, 23, 0)), beamMat(color));
+  beam.position.set(pos.x, gy, pos.z); beam.raycast = () => {}; scene.add(beam);
+  const ring = new THREE.Mesh(BEAM.ringGeo || (BEAM.ringGeo = new THREE.RingGeometry(EXTRACT_RADIUS - 0.9, EXTRACT_RADIUS, 72, 1)), beamMat(color, true));
+  ring.rotation.x = -Math.PI / 2; ring.position.set(pos.x, gy + 0.05, pos.z); ring.raycast = () => {}; scene.add(ring);
   const light = sharedLight || new THREE.PointLight(color, 30, 18, 2);
   light.position.set(pos.x, 3, pos.z); if (sharedLight) { light.color.set(color); light.intensity = 30; } else scene.add(light);
-  return { beam, ring, light };
+  return { beam, ring, light, sig: {}, sigPos: new THREE.Vector3(pos.x, gy, pos.z), sigCol: new THREE.Color(color) };
 }
 function setupExtractions(spawnPos) {
   if (state.range) { // 연습장: 퇴장 지점 1곳(짧은 유지), 유료 탈출 없음 (#209)
@@ -4323,7 +4376,7 @@ function updateExtraction(dt) {
   // 비컨 펄스
   const t = performance.now() * 0.002;
   for (const ex of extractions) {
-    ex.beam.material.opacity = 0.25 + Math.sin(t * 2) * 0.1;
+    ex.beam.material.uniforms.uA.value = 0.9 + Math.sin(t * 2) * 0.2;
   }
 }
 
@@ -4463,6 +4516,7 @@ function updatePlayer(dt) {
   updatePlayerChar(dt, hSpeed, wish.x, wish.z);
   if (viewMode === 'fps') updateFPSCamera();
   else updateTPSCamera(dt);
+  if (FX) FX.applyShake(dt); // (#392)
 
   // 발소리 (3인칭이므로 헤드밥 제거)
   if (player.grounded && hSpeed > 0.5) {
@@ -5190,6 +5244,7 @@ function startReload() {
 
 const _shootRay = new THREE.Raycaster();
 const _aimRay = new THREE.Raycaster();
+const _fxA = new THREE.Vector3(), _fxB = new THREE.Vector3(), _fxC = new THREE.Vector3();
 function fireShot() {
   gun.mag--;
   gun.cooldown = GUN.fireInterval;
@@ -5209,6 +5264,12 @@ function fireShot() {
   const muzzle = (viewMode === 'fps' && gunGroup.visible) ? gunGroup.localToWorld(muzzleLocal.clone()) : pcMuzzle();
   muzzleFlashLight.position.copy(muzzle);
   alertEnemiesAround(player.pos, currentAtt.includes('silencer') ? 16 : 60);
+  if (FX && !scopeShown) { // 총구 화염·탄피 (#392)
+    const q = pc && pc.aimWorld && viewMode === 'tps' ? _fxA.copy(pc.aimWorld).sub(muzzle).normalize() : camera.getWorldDirection(_fxA);
+    FX.muzzle(muzzle, q, { silenced: currentAtt.includes('silencer'), big: GUN.pellets > 1 || GUN.key === 'sniper' ? 1.5 : 1 });
+    if (GUN.key !== 'revolver') { _fxB.set(-q.z, 0, q.x).normalize(); FX.shell(_fxC.copy(muzzle).addScaledVector(q, -0.42).addScaledVector(_fxB, 0.04), _fxB); }
+  }
+  if (FX) FX.shake(0.10 + Math.min(0.12, GUN.recoil * 0.12));
 
   const targets = [...obstacleMeshes, ...propMeshes];
   for (const e of enemies) if (!e.dead) targets.push(e.body, e.head);
@@ -5348,6 +5409,7 @@ function updateProjectiles(dt) {
     if (hits.length) { if (resolveBulletHit(hits[0], _pDir, pr)) anyHit = true; _pNext.copy(hits[0].point); done = true; }
     if (pr.enemy && !pr.whizzed && !pr.hitPlayer && state.phase === 'raid') checkWhizz(pr, _pNext);
     else if (!pr.enemy) checkSuppress(pr, _pNext); // 플레이어 탄이 적 곁을 스치면 제압 (#352)
+    if (pr.enemy && FX) FX.tracer(pr.pos, _pNext, true); // 적 예광탄 (#392)
     pr.pos.copy(_pNext); pr.dist += seg; pr.t += dt;
     if (pr.line) { const a = pr.line.geometry.attributes.position; a.setXYZ(1, pr.pos.x, pr.pos.y, pr.pos.z); a.needsUpdate = true; pr.line.geometry.computeBoundingSphere(); }
     if (done || pr.dist >= pr.range || pr.t > BALLISTICS.maxTime || pr.pos.y < -5) {
@@ -5356,6 +5418,28 @@ function updateProjectiles(dt) {
     }
   }
   if (anyHit) { showHitmarker(); sfx.hitmarker(); }
+}
+// 착탄 재질 분류 (#392) — 재질 이름(굽기 레지스트리)으로 나눈다
+const _surfCache = new WeakMap();
+function surfaceKind(o) {
+  if (o.userData && o.userData.terrainTile) return 'dirt'; const m = Array.isArray(o.material) ? o.material[0] : o.material; if (!m) return 'concrete';
+  let k = _surfCache.get(m); if (k) return k;
+  const n = `${matNameOf(m) || ''} ${m.name || ''}`.toLowerCase();
+  k = m.alphaTest > 0 || /canopy|hedge|grass|ivy|sakura|leaf/.test(n) ? 'leaf' : /corrug|metal|steel|iron|rail|pipe|container|tank|colormap|yellow|rust/.test(n) || m.metalness > 0.35 ? 'metal' : /wood|bark|siding|timber|plank/.test(n) ? 'wood' : /dirt|soil|ground|mud|sand/.test(n) ? 'dirt' : 'concrete';
+  _surfCache.set(m, k); return k;
+}
+// 폭발 그을음 (#392): 바닥에 남는 검은 자국. 재질은 하나를 돌려 쓰고 최대 12개
+let _scorchMat = null, _scorchGeo = null;
+function scorchMesh() {
+  if (!_scorchMat) { const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d'), r = g.createRadialGradient(64, 64, 4, 64, 64, 62); r.addColorStop(0, 'rgba(10,8,6,.9)'); r.addColorStop(0.4, 'rgba(16,13,10,.62)'); r.addColorStop(1, 'rgba(24,20,16,0)'); g.fillStyle = r; g.fillRect(0, 0, 128, 128);
+    for (let i = 0; i < 46; i++) { const a = Math.random() * 6.28, L = 26 + Math.random() * 34; g.strokeStyle = `rgba(12,10,8,${0.15 + Math.random() * 0.3})`; g.lineWidth = 1 + Math.random() * 3; g.beginPath(); g.moveTo(64 + Math.cos(a) * 14, 64 + Math.sin(a) * 14); g.lineTo(64 + Math.cos(a) * L, 64 + Math.sin(a) * L); g.stroke(); }
+    _scorchGeo = new THREE.PlaneGeometry(1, 1); _scorchGeo.rotateX(-Math.PI / 2); _scorchMat = new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }); }
+  const m = new THREE.Mesh(_scorchGeo, _scorchMat); m.raycast = () => {}; m.renderOrder = 2; return m;
+}
+const scorches = [];
+function spawnScorch(pos) {
+  const gy = terrainH(pos.x, pos.z); if (pos.y - gy > 2.5) return;
+  let m = scorches.length >= 12 ? scorches.shift() : scorchMesh(); const s = 3.4 + Math.random() * 1.2; m.scale.set(s, 1, s); m.rotation.y = Math.random() * 6.28; m.position.set(pos.x, Math.max(gy, pos.y - 0.9 > gy + 0.2 ? pos.y - 0.3 : gy) + 0.03, pos.z); scene.add(m); scorches.push(m);
 }
 // 명중 처리 — 적(부위 데미지)/물리통(폭발·임펄스)/연습장 표적/환경 탄흔. 적·표적 명중 시 true(히트마커)
 function resolveBulletHit(h, dir, pr) {
@@ -5366,6 +5450,7 @@ function resolveBulletHit(h, dir, pr) {
   }
   if (ud && ud.enemy && !ud.enemy.dead) {
     const part = enemyHitPart(ud.enemy, ud.part, h.point); // 피격점 → 부위 (#313)
+    if (FX) FX.impact(h.point, _fxB.copy(dir).negate(), ud.enemy.armor > 0 && (part === 'thorax' || part === 'stomach') ? 'armor' : 'cloth');
     const dmg = part === 'head' ? pr.dmgHead : pr.dmgBody;
     damageEnemyPart(ud.enemy, part, dmg);
     if (ud.enemy.hp > 0) { addSuppress(ud.enemy, 0.8); enemyHitReact(ud.enemy, part === 'head', dir); } // 맞으면 주눅 (#352)
@@ -5389,7 +5474,7 @@ function resolveBulletHit(h, dir, pr) {
     if (ud.rangeTarget.kind !== 'gong' && h.face) { _decalN.copy(h.face.normal).transformDirection(h.object.matrixWorld).normalize(); spawnDecal(h.point, _decalN); }
     return true;
   }
-  if (h.face) { _decalN.copy(h.face.normal).transformDirection(h.object.matrixWorld).normalize(); spawnDecal(h.point, _decalN); } // 환경 탄흔 (#208)
+  if (h.face) { _decalN.copy(h.face.normal).transformDirection(h.object.matrixWorld).normalize(); spawnDecal(h.point, _decalN); if (FX) FX.impact(h.point, _decalN, surfaceKind(h.object)); } // 환경 탄흔 (#208) + 착탄 먼지·파편 (#392)
   if (pr.enemy) { pr.result = 'env'; lastEnvHit = h; }
   return false;
 }
@@ -5577,20 +5662,16 @@ function launchRagdoll(e, blastPos, force) {
 
 // 폭발 VFX 풀 (#132): 조명/구체를 미리 생성해 재사용 — 폭발마다 조명을 add/remove 하면
 // three.js 가 씬 전체 셰이더를 재컴파일해 프레임이 끊기던 문제 해결.
+let FX = null; // 교전 연출 파티클 (#392) — initExplosionPool 에서 생성
 const explosionPool = [];
 function initExplosionPool() {
+  FX = createFX(scene, camera, { groundH: terrainH, mobile: IS_MOBILE });
   for (let i = 0; i < 3; i++) {
     // 조명·구체 모두 항상 visible=true 로 씬에 상주 — three.js 는 visible 한 조명만 세어
     // 셰이더를 컴파일하므로, 처음부터 켜두어(밝기 0) 첫 폭발에서 조명 개수가 안 바뀌게 함(#136).
     const light = new THREE.PointLight(0xffb04a, 0, 20, 2);
     scene.add(light);
-    const sphere = new THREE.Mesh(
-      new THREE.SphereGeometry(1, 16, 12),
-      new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0, depthWrite: false }));
-    sphere.scale.setScalar(0.0001); // 사실상 안 보이지만 렌더돼 재질이 사전 컴파일됨
-    sphere.renderOrder = 2;
-    scene.add(sphere);
-    explosionPool.push({ light, sphere, life: 0, max: 0.5, active: false });
+    explosionPool.push({ light, life: 0, max: 0.5, active: false });
   }
 }
 function spawnExplosionFX(pos) {
@@ -5599,9 +5680,7 @@ function spawnExplosionFX(pos) {
   fx.active = true; fx.life = fx.max;
   fx.light.position.copy(pos).setY(pos.y + 0.8);
   fx.light.intensity = 400; // visible 토글 없음 — 밝기만 (재컴파일 방지)
-  fx.sphere.position.copy(pos).setY(pos.y + 0.7);
-  fx.sphere.scale.setScalar(1);
-  fx.sphere.material.opacity = 0.9;
+  if (FX) FX.explosion(pos); spawnScorch(pos);
 }
 
 // 물리 스텝 + 소품/래그돌 동기화 + 연쇄 폭발 처리
@@ -5630,21 +5709,21 @@ function clearPhysics() {
   physProps.length = 0;
   for (const rd of ragdolls) { if (physWorld) physWorld.removeRigidBody(rd.body); }
   ragdolls.length = 0;
-  for (const fx of explosionPool) { fx.active = false; fx.light.intensity = 0; fx.sphere.scale.setScalar(0.0001); fx.sphere.material.opacity = 0; }
+  for (const fx of explosionPool) { fx.active = false; fx.light.intensity = 0;}
+  if (FX) FX.clear();
   propMeshes.length = 0;
   pendingExplosions = [];
 }
 
 function updateEffects(dt) {
+  if (FX && state.phase === 'raid') { FX.setLook(sun.color, sun.intensity, scene.fog.color, scene.fog.near, scene.fog.far); if (!state.paused) { FX.motes(dt); for (const ex of extractions) if (ex.sig) FX.signal(ex.sigPos, ex.sigCol, dt, ex.sig); if (airdropBeacon && airdropBeacon.sig) FX.signal(airdropBeacon.sigPos, airdropBeacon.sigCol, dt, airdropBeacon.sig); } FX.update(state.paused ? 0 : dt); }
   // 폭발 VFX 감쇠 (풀 재사용 — add/remove 없음, #132)
   for (const fx of explosionPool) {
     if (!fx.active) continue;
     fx.life -= dt;
     const k = Math.max(0, fx.life / fx.max);
     fx.light.intensity = 400 * k * k;
-    fx.sphere.scale.setScalar(1 + (1 - k) * 5);
-    fx.sphere.material.opacity = k * 0.9;
-    if (fx.life <= 0) { fx.active = false; fx.light.intensity = 0; fx.sphere.scale.setScalar(0.0001); fx.sphere.material.opacity = 0; } // visible 토글 금지 (#136)
+    if (fx.life <= 0) { fx.active = false; fx.light.intensity = 0; } // visible 토글 금지 (#136)
   }
   for (let i = tracers.length - 1; i >= 0; i--) {
     const t = tracers[i];
@@ -7791,7 +7870,7 @@ function townKonbini(B) {
   B.box(xm, H - 0.05, zm, w - 0.4, 0.06, d - 0.4, TMAT.ceiling);
   for (let x = x0 + 2; x < x1 - 1; x += 3) for (let z = z0 + 2; z < z1 - 1; z += 3) B.box(x, H - 0.1, z, 1.2, 0.04, 0.3, TMAT.fridgeGlow); // 천장 조명
   // 실내: 곤돌라 진열대 3줄 + 냉장 벽 + 계산대 + 잡지 선반
-  const goods = signCanvas(512, 128, (g, W, Hh) => { const r = mulberry32(55); g.fillStyle = '#e8e8e4'; g.fillRect(0, 0, W, Hh); for (let s = 0; s < 3; s++) for (let i = 0; i < 26; i++) { g.fillStyle = `hsl(${Math.floor(r() * 360)},${50 + r() * 40}%,${40 + r() * 30}%)`; g.fillRect(4 + i * 19.5, 6 + s * 41, 15, 34); } });
+  const goods = signCanvas(512, 128, (g, W, Hh) => { const r = mulberry32(55); g.fillStyle = '#e8e8e4'; g.fillRect(0, 0, W, Hh); const PK = ['#b8402f', '#e9e3d2', '#d8a23a', '#4c7a4a', '#3d5f8f', '#f2efe8', '#8a5a3a', '#c9c4b8', '#d9785a']; let pk = 0, left = 0; for (let s = 0; s < 3; s++) for (let i = 0; i < 26; i++) { if (left-- <= 0) { pk = Math.floor(r() * PK.length); left = 1 + Math.floor(r() * 4); } g.fillStyle = PK[pk]; /* 같은 상품이 몇 칸씩 이어지게 (#392) — 전엔 칸마다 무작위 색이라 무지개였다 */ g.fillRect(4 + i * 19.5, 6 + s * 41, 15, 34); } });
   goods.wrapS = THREE.RepeatWrapping; goods.repeat.set(3, 1); // 상품 1개 ≈ 8cm
   const gm = new THREE.MeshStandardMaterial({ map: goods, roughness: 0.7 });
   for (const z of [25.2, 27.4]) {
@@ -8553,7 +8632,7 @@ function tearDownStatic() {
 }
 
 // 선택된 맵의 정적 지오메트리·물리를 구성 (필요 시 이전 맵 teardown)
-let lastBuildInfo = null;
+let lastBuildInfo = null, lastSkyVol = null;
 function applyMap(key) {
   if (builtMapKey === key) return;
   const m = MAPS[key] || MAP_INDUSTRIAL;
@@ -8578,7 +8657,7 @@ function applyMap(key) {
   if (treeBatch) { const n = treeBatch.flush(); treeBatch = null; losMeshes = obstacleMeshes.filter((o) => !o.userData.terrainTile); console.info(`[trees] 모델 나무 메시 ${n}`); } // 빌드가 정한 시야 차폐 목록에 나무를 더한다
   lastBuildInfo = { key, ms: Math.round(performance.now() - t0), baked: !!bk && !!BAKED[key] };
   console.info(`[map] ${key} 빌드 ${lastBuildInfo.ms}ms (${lastBuildInfo.baked ? '구운 형상' : '절차 생성'})`);
-  if (!new URLSearchParams(location.search).has('bake')) buildGrassField(); // 풀잎 (#365) — 정적 형상이 다 놓인 뒤 위에서 내려 찍어 자리를 정한다
+  if (!new URLSearchParams(location.search).has('bake')) { buildGrassField(); lastSkyVol = buildSkyVolume(renderer, scene, WORLD_HALF); } // 하늘 가림 볼륨 (#392) · 풀잎 (#365) — 정적 형상이 다 놓인 뒤 위에서 내려 찍어 자리를 정한다
   for (const c of scene.children) if (!before.has(c)) staticObjects.push(c);
   if (!new URLSearchParams(location.search).has('bake')) splitHeavyRaycastMeshes(); // 굽기 페이지는 형상만 만든다 (#355)
   buildPhysicsStatics();
@@ -8663,7 +8742,7 @@ function splitHeavyRaycastMeshes() {
 }
 
 function clearRaidObjects() {
-  for (const e of enemies) scene.remove(e.group);
+  for (const g of new Set([...enemies.map((e) => e.group), ...corpses])) { scene.remove(g); g.traverse((o) => { if (o.isSkinnedMesh) o.skeleton.dispose(); }); } // 뼈대 텍스처 해제 (#392) — 전엔 레이드마다 약 210장씩 쌓였다
   enemies = [];
   for (const it of interactables) {
     if (it.mesh && it.mesh.userData.raidObject) scene.remove(it.mesh);
@@ -8681,6 +8760,7 @@ function clearRaidObjects() {
   decals = [];
   for (const c of corpses) scene.remove(c);
   corpses = [];
+  for (const m of scorches) scene.remove(m); scorches.length = 0;
   clearPhysics(); // 물리 소품/래그돌 정리 (#119)
 }
 
@@ -8688,10 +8768,12 @@ function clearRaidObjects() {
 let renderHold = false, raidLoadingEl = null;
 /* 워밍업 렌더 (#387): 시야 컬링을 끄고 한 프레임을 실제 경로(그림자·AO·후처리 포함)로 그려, 남은 셰이더 변형과 텍스처·버퍼 업로드를 로딩 화면 뒤에서 끝낸다. */
 function warmupRender() {
+  const _sm = scorchMesh(); scene.add(_sm); // 그을음 재질도 미리 (#392)
+  const _pv = pc ? [pc.group, pc.gunPivot].filter(Boolean).map((o) => [o, o.visible]) : []; for (const [o] of _pv) o.visible = true; // 1인칭으로 시작해도 3인칭 전환 때 컴파일이 없게 (#392)
   const off = []; scene.traverse((o) => { if (o.frustumCulled) { o.frustumCulled = false; off.push(o); } });
   const t0 = performance.now();
   try { if (composer) composer.render(); else renderer.render(scene, camera); } catch (e) { console.warn('워밍업 렌더 실패:', e && e.message); }
-  finally { for (const o of off) o.frustumCulled = true; }
+  finally { for (const o of off) o.frustumCulled = true; for (const [o, v] of _pv) o.visible = v; scene.remove(_sm); }
   console.info(`[raid] 워밍업 렌더 ${Math.round(performance.now() - t0)}ms (${off.length}개 객체)`);
 }
 async function beginRaid(key) {
@@ -8706,10 +8788,10 @@ async function beginRaid(key) {
       const t0 = performance.now();
       /* 컴포저의 렌더 타깃을 걸고 컴파일한다 (#387) — 화면(타깃 없음) 기준으로 컴파일하면 톤매핑·출력 색공간이 달라 실제로는 쓰지 않는 변형이 만들어지고,
          진짜 변형은 처음 화면에 들어올 때 하나씩 컴파일돼 멈칫거렸다. */
-      const _rt = composer ? composer.readBuffer : null; if (_rt) renderer.setRenderTarget(_rt);
+      const _rt = scenePass ? scenePass.rt : null; if (_rt) renderer.setRenderTarget(_rt);
       const _cp = renderer.compileAsync(scene, camera).catch(() => {}); if (_rt) renderer.setRenderTarget(null);
       await Promise.race([_cp, new Promise((r) => setTimeout(r, 15000))]);
-      warmupRender();
+      for (const e of enemies) e.group.visible = true; warmupRender(); collectSmallCasters();
       console.info(`[raid] 셰이더 선컴파일 ${Math.round(performance.now() - t0)}ms`);
     }
   } finally { renderHold = false; raidLoadingEl.style.display = 'none'; }
@@ -8718,7 +8800,7 @@ function startRaid(mapKey) {
   if (!assetsReady) return;
   clearRaidObjects();
   clearHitDir(); whizzCount = 0; lastWhizz = null; coverStats = { searches: 0, found: 0, rays: 0, cands: 0 };
-  applyMap(mapKey || currentMapKey); // 선택 맵 구성 (전환 시 이전 맵 teardown)
+  ATMO.uSkyBox.value.w = 1; applyMap(mapKey || currentMapKey); // 선택 맵 구성 (전환 시 이전 맵 teardown)
   const isRange = !!(MAPS[currentMapKey] && MAPS[currentMapKey].range); // 사격 연습장 모드 (#209)
   state.range = isRange;
   dom.rangeHud.style.display = isRange ? 'block' : 'none'; dom.hud.classList.toggle('range', isRange); if (isRange) resetRange(); // 스코어 HUD (#292) + 터치 버튼 (#295)
@@ -9170,10 +9252,10 @@ function showMapSelect() {
     for (const key of Object.keys(MAPS)) {
       const m = MAPS[key];
       const card = document.createElement('button');
-      card.style.cssText = 'width:300px;padding:22px 20px;border-radius:10px;cursor:pointer;text-align:left;color:#e6eede;background:rgba(24,32,24,.85);border:1px solid rgba(255,255,255,.16);transition:all .12s';
+      card.style.cssText = 'width:300px;padding:0;overflow:hidden;border-radius:10px;cursor:pointer;text-align:left;color:#e6eede;background:rgba(24,32,24,.85);border:1px solid rgba(255,255,255,.16);transition:all .12s';
       card.onmouseenter = () => { card.style.borderColor = '#8fb06a'; card.style.background = 'rgba(60,80,50,.7)'; };
       card.onmouseleave = () => { card.style.borderColor = 'rgba(255,255,255,.16)'; card.style.background = 'rgba(24,32,24,.85)'; };
-      card.innerHTML = `<div style="font-size:20px;font-weight:700;margin-bottom:8px">${m.name}</div><div style="font-size:13px;color:#a8b6a0;line-height:1.5">${m.desc}</div>`;
+      card.innerHTML = `<div style="height:168px;background:#1b241d url(assets/ui/map_${key}.jpg) center/cover;border-bottom:1px solid rgba(255,255,255,.12)"></div><div style="padding:16px 18px 18px"><div style="font-size:20px;font-weight:700;margin-bottom:8px">${m.name}</div><div style="font-size:13px;color:#a8b6a0;line-height:1.5">${m.desc}</div></div>`; // 실제 게임 화면 (#392) — scripts/dev/qa_shots.py 캡처를 줄인 것
       card.onclick = () => { mapSelectEl.style.display = 'none'; beginRaid(key); };
       row.appendChild(card);
     }
@@ -9413,6 +9495,7 @@ function loop() {
   if (gradePass) gradePass.uniforms.uTime.value = now / 1000;
   if (renderHold) return;                 // 셰이더 선컴파일 중 (#325)
   if (PERF_HUD) perfHudTick(now);
+  if (state.phase === 'raid') { cullCharacters(); updateSmallCasters(dt); }
   if (composer) composer.render();       // 항상 컴포저 경유 (톤매핑 일관) — 효과 OFF 는 GTAO/블룸 패스만 비활성
   else renderer.render(scene, camera);
 }
@@ -9503,7 +9586,7 @@ window.__ex = {
   },
   _startRaid(k) { startRaid(k); }, keys, get pc() { return pc; }, // 모션 QA (#328): 키 주입·캐릭터 액션 가중치 확인
   _hitDir(i, x, z) { const e = enemies[i]; if (!e || e.dead) return null; e.state = 'combat'; e.rollT = 1; enemyHitReact(e, false, new THREE.Vector3(x, 0, z)); e.rollT = 0; return { side: enemyHitSide(e, new THREE.Vector3(x, 0, z)), clip: e.oneShot ? e.oneShot.getClip().name : null }; },
-  _killDir(i, x, z) { const e = enemies[i]; if (!e || e.dead) return null; killEnemy(e, new THREE.Vector3(x, 0, z)); return { side: enemyHitSide(e, new THREE.Vector3(x, 0, z)), clip: e.actDeath ? e.actDeath.getClip().name : null }; }, _renderer: renderer, _scene: scene, _setRes(l) { setResolution(l); }, get _composer() { return composer; }, get _passes() { return { gtao: gtaoPass, bloom: bloomPass, grade: gradePass }; }, get _gfx() { return { scale: renderScale, ao: !!(gtaoPass && gtaoPass.enabled), bloom: !!(bloomPass && bloomPass.enabled) }; }, _airdrop() { triggerAirdrop(); }, _beginRaid(k) { return beginRaid(k); }, _loadBaked(k) { return loadBaked(k); }, get bakeInfo() { return { hash: SRC_HASH, loaded: Object.keys(BAKED), last: lastBuildInfo }; },
+  _killDir(i, x, z) { const e = enemies[i]; if (!e || e.dead) return null; killEnemy(e, new THREE.Vector3(x, 0, z)); return { side: enemyHitSide(e, new THREE.Vector3(x, 0, z)), clip: e.actDeath ? e.actDeath.getClip().name : null }; }, _renderer: renderer, _scene: scene, _setRes(l) { setResolution(l); }, get _composer() { return composer; }, get _fx() { return FX; }, get _atmo() { return { ATMO, vol: lastSkyVol }; }, get _cull() { return cullStats; }, get _passes() { return { scene: scenePass, gtao: gtaoPass, bloom: bloomPass, grade: gradePass }; }, get _gfx() { return { scale: renderScale, ao: !!(gtaoPass && gtaoPass.enabled), bloom: !!(bloomPass && bloomPass.enabled) }; }, _airdrop() { triggerAirdrop(); }, _beginRaid(k) { return beginRaid(k); }, _loadBaked(k) { return loadBaked(k); }, get bakeInfo() { return { hash: SRC_HASH, loaded: Object.keys(BAKED), last: lastBuildInfo }; },
   _fire() { if (state.phase !== 'raid') return; if (gun.mag <= 0) gun.mag = GUN.magSize; fireShot(); }, // QA: 트리거 게이트(포인터락·raiseT 등) 우회 1발, 탄창 자동 보충 (#292)
   get rangeTargets() { return rangeTargets; }, get drill() { return drill; }, _startDrill() { startDrill(); }, _rangeTick(dt) { updateRangeTargets(dt); }, _cycleDrillMode() { cycleDrillMode(); }, get recoilPat() { return recoilPat; }, // QA (#295/#298)
   get grassField() { return grassField; }, GRASS,
@@ -9522,7 +9605,7 @@ window.__ex = {
   get _map() { return { current: currentMapKey, built: builtMapKey, maps: Object.keys(MAPS) }; },
   get _lootSpots() { return LOOT_SPOTS; }, get _colliders() { return colliders; }, _plantTrees(list) { const fb = forestBatch(); let n = 0; for (const [k, tx, tz, h, seed] of list) { placeCardTree(fb, k, tx, tz, h, 0.35, seed); n++; } let m = fb.flush(); if (treeBatch) { m += treeBatch.flush(); treeBatch = null; } return [n, m]; }, get _lootStat() { return lastLootStat; }, get _interactables() { return interactables; }, get _sch() { return SCH; }, get _site() { return currentMapKey === 'school' ? SCH : IND; }, get _scene() { return scene; },
   // 화면 캡처 QA (#362): 한 프레임을 직접 그려 JPEG 으로 돌려주고, 그 프레임의 드로콜·삼각형·소요 시간을 lastShot 에 남긴다
-  _shot(q = 0.9) { const info = renderer.info, ar = info.autoReset; info.autoReset = false; info.reset(); skyMesh.position.copy(camera.position); updateSunShadow(true); const t0 = performance.now(); if (composer) composer.render(); else renderer.render(scene, camera); renderer.getContext().finish(); this.lastShot = { calls: info.render.calls, tris: info.render.triangles, ms: +(performance.now() - t0).toFixed(1), programs: info.programs ? info.programs.length : 0, geos: info.memory.geometries, tex: info.memory.textures }; info.autoReset = ar; return canvas.toDataURL('image/jpeg', q); },
+  _shot(q = 0.9) { const info = renderer.info, ar = info.autoReset; info.autoReset = false; info.reset(); skyMesh.position.copy(camera.position); updateSunShadow(true); cullCharacters(); const t0 = performance.now(); if (composer) composer.render(); else renderer.render(scene, camera); renderer.getContext().finish(); this.lastShot = { calls: info.render.calls, tris: info.render.triangles, ms: +(performance.now() - t0).toFixed(1), programs: info.programs ? info.programs.length : 0, geos: info.memory.geometries, tex: info.memory.textures }; info.autoReset = ar; return canvas.toDataURL('image/jpeg', q); },
   // 렌더 QA (#319): 룩 전환·톤매핑 비교·낙화 상태
   applyLook(k) { currentLook = null; applyLook(k); }, LOOKS, _tone(name, exp) { renderer.toneMapping = { aces: THREE.ACESFilmicToneMapping, agx: THREE.AgXToneMapping, neutral: THREE.NeutralToneMapping }[name] ?? renderer.toneMapping; if (exp) renderer.toneMappingExposure = exp; }, get townFx() { return townFx; }, get sakura() { return SAKURA_TREES; }, _townTick(dt) { updateTownFx(dt); }, _shadow() { updateSunShadow(true); return { t: sun.target.position.toArray(), half: SHADOW_HALF }; },
   _dbgAim() {
