@@ -39,7 +39,7 @@ async function run() {
   const start = document.getElementById('btn-start');
   if (!(await waitFor(() => !!window.__ex && start && !start.disabled, 120000, 100))) { bad('에셋 로딩이 끝나지 않음(시작 버튼 비활성)'); return res; }
   const x = window.__ex;
-  for (const h of ['loadingVisible', 'renderHold', '_hold', 'bakeInfo', 'projectiles', '_los', '_openPoint', 'raySplit', 'grenades', 'grenadeStats', '_giveGrenade', '_throwGrenade', '_stepGrenades', '_terrainH']) if (!(h in x)) { bad(`QA 훅 __ex.${h} 없음 — 훅이 빠지면 검사가 조용히 통과하므로 실패로 본다`); return res; }
+  for (const h of ['loadingVisible', 'renderHold', '_hold', 'bakeInfo', 'projectiles', '_los', '_openPoint', 'raySplit', 'grenades', 'grenadeStats', '_giveGrenade', '_throwGrenade', '_stepGrenades', '_terrainH', 'nav', 'NAV_BUDGET_MS']) if (!(h in x)) { bad(`QA 훅 __ex.${h} 없음 — 훅이 빠지면 검사가 조용히 통과하므로 실패로 본다`); return res; }
   start.click();
   const ms = document.getElementById('mapselect');
   const cards = ms ? [...ms.querySelectorAll('button')].slice(0, -1) : []; // 마지막은 '취소'
@@ -96,6 +96,14 @@ async function run() {
       res.info.losMs = +mean.toFixed(2); res.info.losP90 = +p90.toFixed(2); res.info.rayProxies = x.raySplit ? x.raySplit.proxies : 0;
       if (mean > 2.5 || p90 > 8) bad(`시야(LOS) 레이 평균 ${mean.toFixed(1)} ms · p90 ${p90.toFixed(1)} ms — 병합 메시 레이캐스트 비용 회귀 (#355: 가속 전 벚꽃 동네 27 ms)`); }
     else res.warn.push('시야 레이 비용 표본이 부족함(열린 지점 쌍을 못 찾음)'); }
+
+  // 적 길 찾기 (#378): 닿을 수 있는 두 지점 24쌍의 경로가 모두 나와야 한다. 적이 없는 연습장은 격자를 만들지 않는다. 실제로 걸어서 도달하는지는 scripts/dev/qa_nav.js 가 본다.
+  if (x.enemies.length) {
+    if (!x.nav) bad('적이 있는 맵인데 길 찾기 격자(nav)가 없음');
+    else { const nav = x.nav, seat = () => { const p = x._openPoint(); return nav.snap(p.x, x._terrainH(p.x, p.z), p.z, 14); }; let ok = 0, n = 0; x._hold(true);
+      for (let i = 0; i < 24; i++) { const a = seat(), b = seat(); if (!a || !b) continue; n++; const j = nav.request(a, b); for (let k = 0; k < 4000 && !j.done; k++) nav.tick(x.NAV_BUDGET_MS); if (j.pts) ok++; }
+      x._hold(false); res.info.nav = `${ok}/${n} · 격자 ${nav.stats.ms}ms`; if (n < 20 || ok < n) bad(`길 찾기 실패 ${n - ok}/${n} (시도 24)`); }
+  } else res.info.nav = '적 없음';
 
   // 셰이더 준비(renderHold) 중 시뮬 정지 게이트 — 실제 컴파일은 메인 스레드를 막아 중간 관측이 안 되므로 훅으로 보류를 강제한다.
   // 루프(rAF)는 도는데(렌더만 건너뜀) 타이머·이동·발사체는 멈춰 있어야 하고, 풀리면 다시 진행해야 한다.

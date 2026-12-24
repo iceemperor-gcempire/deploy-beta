@@ -6,6 +6,7 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { ATMO, buildSkyVolume } from 'exshoot/atmosphere'; // 셰이더 조각을 바꾸므로 재질이 컴파일되기 전에 (#392)
 import { ScenePass } from 'exshoot/pipeline';
 import { createFX } from 'exshoot/fx';
+import { buildNav } from 'exshoot/nav';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
@@ -3420,7 +3421,9 @@ function isPointOpen(x, z, r) {
   return true;
 }
 
+function navSeat(p) { const q = nav && nav.snap(p.x, terrainH(p.x, p.z), p.z, 14); return q ? p.set(q.x, q.y, q.z) : p; } // 닿을 수 있는 땅 위로 (#378) — 막힌 구석에 태어나면 평생 못 나온다
 function spawnEnemyAt(p, waypoint) {
+  navSeat(p);
   const m = makeEnemyMesh();
   m.group.position.copy(p);
   scene.add(m.group);
@@ -3454,6 +3457,7 @@ function spawnEnemies(avoidPos) {
     do { p = randomOpenPoint(); } while (p.distanceTo(avoidPos) < 42); // 스폰 안전 반경 (#110)
     let wp;
     do { wp = randomOpenPoint(); } while (wp.distanceTo(avoidPos) < 35); // 첫 웨이포인트도 스폰 근처 금지 (#110)
+    wp.y = terrainH(wp.x, wp.z);
     spawnEnemyAt(p, wp);
   }
   spawnBoss(avoidPos);
@@ -3463,6 +3467,7 @@ function spawnEnemies(avoidPos) {
 function spawnBoss(avoidPos) {
   let p;
   do { p = randomOpenPoint(); } while (p.distanceTo(avoidPos) < 40);
+  navSeat(p);
   const m = makeEnemyMesh(true);
   m.model.scale.multiplyScalar(1.07);
   m.model.traverse((o) => {
@@ -3643,7 +3648,7 @@ function coverTick(e, dt, dist) {
   let cv = e.cover;
   if (!cv) {
     e.exposeT += dt;
-    if (!e.coverProne || e.coverCd > 0 || dist < COVER.minPlayerDist || enemyLegsOut(e)) return null;
+    if (e.fy > terrainH(e.pos.x, e.pos.z) + 0.6 || !e.coverProne || e.coverCd > 0 || dist < COVER.minPlayerDist || enemyLegsOut(e)) return null;
     if (!e.coverGen && !(e.suppress > COVER.trigger || e.reloadT > 0.3 || e.exposeT > e.exposeLimit)) return null;
     if (!e.coverGen) { e.coverGen = coverSearch(e, dist); e.coverGenT = performance.now(); coverStats.searches++; }
     if (coverBudget <= 0) return null; // 이번 프레임 탐색 몫은 다른 적이 썼다 — 다음 프레임에 이어서
@@ -3736,6 +3741,48 @@ function collectSmallCasters() {
   smallT = 0; updateSmallCasters(1); console.info(`[shadow] 거리로 끄는 소품 ${smallCasters.length}`);
 }
 function updateSmallCasters(dt) { smallT -= dt; if (smallT > 0) return; smallT = 0.35; for (const c of smallCasters) c.o.castShadow = Math.hypot(c.x - player.pos.x, c.z - player.pos.z) < 16 + c.r * 26; }
+// ── 길 찾기 (#378): 격자와 A* 는 src/nav.js. 여기서는 길을 청하고 따라간다 ──
+let nav = null;
+const NAV_BUDGET_MS = 1.2; // 프레임당 길 찾기 시간 — 모자라면 다음 프레임에 이어서
+const navGoal = new THREE.Vector3();
+function navClear(e) { if (e.navJob) e.navJob.cancel = true; e.navJob = null; e.navPath = null; }
+// target 으로 가는 이번 프레임의 방향. 도착했거나 갈 길이 없으면 null (e.navEnd: 'arrived' | 'none')
+function navMove(e, target, stopR) {
+  e.navEnd = null;
+  const flat = Math.hypot(target.x - e.pos.x, target.z - e.pos.z);
+  if (flat < stopR && Math.abs(target.y - e.fy) < 0.6) { navClear(e); e.navEnd = 'arrived'; return null; }
+  if (!nav) return flat > 0.01 ? new THREE.Vector3((target.x - e.pos.x) / flat, 0, (target.z - e.pos.z) / flat) : null;
+  if (e.navJob && e.navJob.done) { e.navPath = e.navJob.pts ? { pts: e.navJob.pts, i: 0, to: e.navJob.to } : null; if (!e.navPath) { e.navJob = null; e.navEnd = 'none'; return null; } e.navJob = null; }
+  const p = e.navPath, stale = !p || Math.hypot(p.to.x - target.x, p.to.z - target.z) > 2 || Math.abs(p.to.y - target.y) > 1.2;
+  if (stale && !e.navJob) e.navJob = nav.request({ x: e.pos.x, y: e.fy, z: e.pos.z }, target);
+  if (!p) return null; // 길을 찾는 몇 프레임은 서 있는다
+  while (p.i < p.pts.length) {
+    const q = p.pts[p.i], d = Math.hypot(q.x - e.pos.x, q.z - e.pos.z);
+    if (d > Math.max(0.1, e.navStep || 0)) return new THREE.Vector3((q.x - e.pos.x) / d, 0, (q.z - e.pos.z) / d); // 한 걸음 안까지 간다 — 일찍 넘기면 모서리·계단 옆을 잘라 막힌다
+    if (Math.abs(q.y - e.fy) > 0.7) { navClear(e); return null; } // 자리는 맞는데 층이 다르다(밀려 내려옴) → 다시 찾는다
+    p.i++;
+  }
+  if (stale) return null; // 새 길을 기다리는 중
+  navClear(e); e.navEnd = 'arrived'; return null; // 길 끝 = 목표에 가장 가까운 닿을 수 있는 자리
+}
+// 순찰 목표: 대개 지상, 위층이 있는 맵에서는 가끔 위층·옥상
+function patrolPoint() { const u = nav && Math.random() < 0.16 ? nav.randomUpper() : null; if (u) return new THREE.Vector3(u.x, u.y, u.z); const p = randomOpenPoint(); p.y = terrainH(p.x, p.z); return p; }
+// 놓친 자리 근처를 뒤진다 — 바로 순찰로 돌아가지 않고 가까운 두세 곳을 확인
+function searchPoint(e) {
+  for (let i = 0; i < 8 && nav; i++) { const a = Math.random() * Math.PI * 2, r = 3 + Math.random() * 6, q = nav.snap(e.pos.x + Math.sin(a) * r, e.fy, e.pos.z + Math.cos(a) * r, 1.5); if (q && Math.abs(q.y - e.fy) < 1.2) return new THREE.Vector3(q.x, q.y, q.z); }
+  return patrolPoint();
+}
+// 한 걸음 옮긴다. 발 높이(e.fy)는 층을 따라가고, 발밑이 스텝보다 깊게 꺼지면(난간·옥상 끝) 옮기지 않는다
+function enemySeat(e) { if (e.fy === undefined || Math.abs(e.pos.x - e.sx) + Math.abs(e.pos.z - e.sz) > 1.5) { e.fy = nav ? nav.support(e.pos.x, e.pos.z, e.pos.y, 0.6) : terrainH(e.pos.x, e.pos.z); e.pos.y = e.fy; navClear(e); } }
+function enemyStep(e, dx, dz) {
+  const px = e.pos.x, pz = e.pos.z, vy = e.pos.y; e.navStep = Math.hypot(dx, dz);
+  e.pos.x += dx; e.pos.z += dz; e.pos.y = Math.max(e.fy, terrainH(e.pos.x, e.pos.z));
+  if (nav) for (let i = 0; i < 3; i++) { const up = nav.support(e.pos.x, e.pos.z, e.pos.y, 0.55); if (up <= e.pos.y + 0.001) break; e.pos.y = up; } // 오를 수 있는 단을 낮은 것부터 다 오른 뒤에 막힘을 판정한다 — 충돌체 순서대로 하면 '다음 단'이 먼저 걸려 밀려난다
+  resolveHorizontal(e.pos, 0.4, 0.1, 1.7);
+  const y = nav ? nav.support(e.pos.x, e.pos.z, e.pos.y) : e.pos.y;
+  if (y < e.fy - 0.6) { e.pos.x = px; e.pos.z = pz; } else e.fy = y;
+  e.pos.y = vy;
+}
 function updateEnemy(e, dt) {
   if (e.dead) {
     if (e.actDeath) {
@@ -3750,7 +3797,7 @@ function updateEnemy(e, dt) {
       else if (e.fallAxis === 'right') e.group.rotation.z = -Math.PI / 2 * k * settle;
       else e.group.rotation.x = -Math.PI / 2 * k * settle;
       e.group.rotation.y += (e.fallYaw || 0) * dt * 2.6;
-      e.group.position.y = 0.32 * k;
+      e.group.position.y = (e.fy || 0) + 0.32 * k;
     }
     return;
   }
@@ -3758,6 +3805,7 @@ function updateEnemy(e, dt) {
     e.hp -= e.bleed * dt;
     if (e.hp <= 0) { killEnemy(e); return; }
   }
+  enemySeat(e);
   const eyeH = e.crouched ? 1.05 : 1.6;
   const eyePos = new THREE.Vector3(e.pos.x, e.pos.y + eyeH, e.pos.z);
   const detectEye = e.cover ? new THREE.Vector3(e.cover.qx, e.pos.y + 1.6, e.cover.qz) : eyePos; // 엄폐 중 탐지는 쏠 자리(Q)의 선 눈높이 — 숨어 있다고 "놓쳤다"며 추격으로 풀리지 않게 (#352)
@@ -3801,15 +3849,14 @@ function updateEnemy(e, dt) {
       e.group.rotation.y += THREE.MathUtils.clamp(dyg, -dt * 10, dt * 10);
     }
   } else if (e.state === 'patrol') {
-    const d = e.waypoint.clone().sub(e.pos); d.y = 0;
-    if (d.length() < 1.6) {
-      e.idleTimer -= dt;
-      if (e.idleTimer <= 0) { e.waypoint = randomOpenPoint(); e.idleTimer = 1 + Math.random() * 3; }
-    } else { moveDir = d.normalize(); speed = ENEMY.walkSpeed; }
+    if (e.idleTimer > 0) e.idleTimer -= dt; // 도착한 자리에서 둘러보는 중
+    else {
+      moveDir = navMove(e, e.waypoint, 1.2); speed = ENEMY.walkSpeed;
+      if (e.navEnd) { const s = e.search > 0; if (s) e.search--; e.waypoint = s ? searchPoint(e) : patrolPoint(); e.idleTimer = s ? 0.6 + Math.random() * 0.9 : 1 + Math.random() * 3; }
+    }
   } else if (e.state === 'chase') {
-    const d = e.lastKnown.clone().sub(e.pos); d.y = 0;
-    if (d.length() < 2) { e.state = 'patrol'; e.waypoint = randomOpenPoint(); }
-    else { moveDir = d.normalize(); speed = ENEMY.runSpeed; }
+    moveDir = navMove(e, e.lastKnown, 1.5); speed = ENEMY.runSpeed;
+    if (e.navEnd) { e.state = 'patrol'; e.search = 2 + Math.floor(Math.random() * 2); e.waypoint = searchPoint(e); e.idleTimer = 0.5; } // 마지막으로 본 자리 도착 → 근처 수색
   } else if (e.state === 'combat' && e.rollT > 0) {
     // 회피 구르기 중: 구르는 방향으로 이동/회전, 사격 중지
     e.rollT -= dt;
@@ -3841,7 +3888,7 @@ function updateEnemy(e, dt) {
         if (dist > ENEMY.fireRange * 0.85) e.combatMove = 'approach';
         else if (dist < 5) e.combatMove = 'retreat';
       }
-      if (e.combatMove === 'approach') { moveDir = toPlayer.clone().normalize(); speed = ENEMY.runSpeed; }
+      if (e.combatMove === 'approach') { moveDir = navMove(e, navGoal.copy(e.lastKnown), 1.5); speed = ENEMY.runSpeed; }
       else if (e.combatMove === 'retreat') { moveDir = toPlayer.clone().normalize().negate(); speed = ENEMY.walkSpeed; }
     }
 
@@ -3880,9 +3927,7 @@ function updateEnemy(e, dt) {
     }
     if (e.actLimp && (e.hp < (e.maxHp || ENEMY.hp) * 0.35 || enemyLegsOut(e)) && e.rollT <= 0) speed = Math.min(speed, 0.62); // 다리 파괴도 절뚝임 (#313)
     const preX = e.pos.x, preZ = e.pos.z;
-    e.pos.x += moveDir.x * speed * dt;
-    e.pos.z += moveDir.z * speed * dt;
-    e.pos.y = terrainH(e.pos.x, e.pos.z); resolveHorizontal(e.pos, 0.4, 0.1, 1.7); // (#375) 높이를 먼저 지면으로 되돌린 뒤 해소 — 낮은 바닥판(학교 1층 0.3 m)에 올라선 높이가 프레임 끝까지 남는다
+    enemyStep(e, moveDir.x * speed * dt, moveDir.z * speed * dt);
     const movedDist = Math.hypot(e.pos.x - preX, e.pos.z - preZ); // 실제 변위
 
     // 근거리 적 발소리 (거리 감쇠) — 벽에 막히면 안 남
@@ -3898,9 +3943,9 @@ function updateEnemy(e, dt) {
     e.stuckTimer += dt;
     if (e.stuckTimer > 1.5) {
       if (e.pos.distanceTo(e.lastPos) < 0.6) {
-        e.waypoint = randomOpenPoint();
-        if (e.state === 'chase') e.state = 'patrol';
-      }
+        if (nav && e.navPath) nav.avoid(e.pos.x, e.fy, e.pos.z); navClear(e); e.stuckN = (e.stuckN || 0) + 1; // 먼저 길을 다시 찾고, 거듭 막히면 목표를 바꾼다
+        if (e.stuckN > 1) { e.stuckN = 0; if (e.state !== 'combat') { e.state = 'patrol'; e.search = 0; e.waypoint = patrolPoint(); } }
+      } else e.stuckN = 0;
       e.lastPos.copy(e.pos);
       e.stuckTimer = 0;
     }
@@ -3909,7 +3954,7 @@ function updateEnemy(e, dt) {
   // 맵 경계 + 지형 높이 추종
   e.pos.x = THREE.MathUtils.clamp(e.pos.x, -WORLD_HALF + 2, WORLD_HALF - 2);
   e.pos.z = THREE.MathUtils.clamp(e.pos.z, -WORLD_HALF + 2, WORLD_HALF - 2);
-  { const gy = terrainH(e.pos.x, e.pos.z); if (e.pos.y < gy || e.pos.y > gy + 0.56) e.pos.y = gy; } // 스텝업(≤0.55)으로 올라선 바닥판 위에서는 그 높이를 유지 (#375 — 전엔 매 프레임 지면으로 되돌려 바닥에 0.3 m 묻혔다)
+  e.sx = e.pos.x; e.sz = e.pos.z; { const dy = e.fy - e.pos.y; e.pos.y = Math.abs(dy) < 0.005 ? e.fy : e.pos.y + dy * Math.min(1, dt * 14); } // 보이는 높이는 계단 턱을 부드럽게 잇는다
 
   // --- 애니메이션 (전환 디바운스: 매 프레임 reset 반복 → 바인드포즈 고정 방지) ---
   if (e.actIdle && e.actRun && !e.oneShot) {
@@ -5596,7 +5641,7 @@ function spawnPhysBarrel(x, z, explosive) {
 function removeMovementCollider(p) {
   if (!p.mCol) return;
   const i = colliders.indexOf(p.mCol); if (i >= 0) colliders.splice(i, 1);
-  p.mCol = null;
+  p.mCol = null; if (nav) nav.setBlockers(physProps.filter((q) => q.mCol).map((q) => q.mCol));
 }
 function blackenProp(p) {
   p.mesh.traverse((o) => { if (o.isMesh && o.material) { o.material = o.material.clone(); o.material.color.multiplyScalar(0.25); if (o.material.emissive) o.material.emissive.setHex(0); } });
@@ -5854,7 +5899,7 @@ function grenadeFlee(e, dt) {
     let best = null, bestD = -1;
     for (const dir of _fleeDirs) {
       const x2 = e.pos.x + dir.x * 2.5, z2 = e.pos.z + dir.z * 2.5, x5 = e.pos.x + dir.x * 5, z5 = e.pos.z + dir.z * 5;
-      if (!isPointOpen(x2, z2, 0.45) || !isPointOpen(x5, z5, 0.45)) continue;
+      if (nav ? !nav.lineClear({ x: e.pos.x, y: e.fy, z: e.pos.z }, { x: x5, y: e.fy, z: z5 }) : !isPointOpen(x2, z2, 0.45) || !isPointOpen(x5, z5, 0.45)) continue;
       const dd = Math.hypot(x5 - g.pos.x, z5 - g.pos.z);
       if (dd > bestD) { bestD = dd; best = dir; }
     }
@@ -8622,7 +8667,7 @@ let staticObjects = []; // 현재 정적 맵이 scene 에 추가한 최상위 �
 
 function tearDownStatic() {
   for (const o of staticObjects) { scene.remove(o); o.traverse && o.traverse((c) => c.geometry && c.geometry.dispose && c.geometry.dispose()); }
-  staticObjects = [];
+  staticObjects = []; nav = null;
   colliders = [];
   obstacleMeshes = [];
   losMeshes = [];
@@ -8660,6 +8705,7 @@ function applyMap(key) {
   if (!new URLSearchParams(location.search).has('bake')) { buildGrassField(); lastSkyVol = buildSkyVolume(renderer, scene, WORLD_HALF); } // 하늘 가림 볼륨 (#392) · 풀잎 (#365) — 정적 형상이 다 놓인 뒤 위에서 내려 찍어 자리를 정한다
   for (const c of scene.children) if (!before.has(c)) staticObjects.push(c);
   if (!new URLSearchParams(location.search).has('bake')) splitHeavyRaycastMeshes(); // 굽기 페이지는 형상만 만든다 (#355)
+  if (!m.range && !new URLSearchParams(location.search).has('bake')) { nav = buildNav(colliders, terrainH, WORLD_HALF); const s = nav.stats; console.info(`[nav] ${key} 격자 ${s.nodes}칸, 이어진 땅 ${s.reach}칸(위층 ${s.upper}), 덩어리 ${s.comps}, ${s.ms}ms`); } // (#378) 적이 없는 연습장은 만들지 않는다
   buildPhysicsStatics();
   checkMapOverlaps(); // 배치 겹침 진단 (#215) — 겹침 있으면 console.warn + mapOverlaps 에 저장
   builtMapKey = key;
@@ -8883,6 +8929,7 @@ function startRaid(mapKey) {
   if (!isRange) { // 연습장은 적·루팅·물리통 없음 (#209)
     spawnLoot();
     spawnPhysProps(); // 동적 물리 배럴/폭발통 (#119)
+    nav.reset(); nav.setBlockers(physProps.filter((q) => q.mCol).map((q) => q.mCol)); // (#378)
     spawnEnemies(spawn);
   } else { state.airdropDone = true; }
   setupExtractions(spawn);
@@ -9478,6 +9525,7 @@ function loop() {
     updateProjectiles(dt); // 발사체 비행·명중 (#301)
     updateGrenades(dt); // 수류탄 비행·퓨즈 (#359) — 적 회피가 이번 프레임 위치를 보도록 적 갱신 앞
     for (const e of enemies) updateEnemy(e, dt);
+    if (nav) nav.tick(NAV_BUDGET_MS); // (#378)
     updatePhysics(dt); // Rapier 스텝 + 소품/래그돌 동기화 (#119)
     if (state.range) updateRangeTargets(dt); // 스틸 공 흔들림 (#292)
     updateExtraction(dt);
@@ -9557,6 +9605,7 @@ window.__ex = {
   // (#355) QA: LOS 비용 분해 — 지형 샘플링 vs 메시 레이캐스트, 그리고 losMeshes 규모(상위 메시 삼각형 수·경계 반경)
   get losInfo() { const rows = losMeshes.map((m) => { const g = m.geometry; if (!g.boundingSphere) g.computeBoundingSphere(); return { tris: Math.round((g.index ? g.index.count : g.attributes.position.count) / 3), r: +g.boundingSphere.radius.toFixed(1), inst: !!m.isInstancedMesh }; }); rows.sort((a, b) => b.tris - a.tris); return { meshes: rows.length, tris: rows.reduce((s, r) => s + r.tris, 0), top: rows.slice(0, 6) }; },
   get raySplit() { return raySplit; },
+  get nav() { return nav; }, NAV_BUDGET_MS, // 길 찾기 (#378)
   // (#355) QA: 프록시 대상과 원본(쪼개기 전) 대상으로 같은 레이를 쏴 최근접 히트(거리·객체 userData·면 법선)가 같은지
   _rayCompare(n = 200, far = 60) { if (!raySplit) return null; const proxyList = obstacleMeshes, origList = [...obstacleMeshes.filter((o) => !o.isRayAccel), ...raySplit.originals];
     let same = 0, diff = 0, bothMiss = 0, tp = 0, to = 0; const bad = [];
